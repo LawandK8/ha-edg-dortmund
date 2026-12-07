@@ -1,5 +1,16 @@
+import socket
+import sys
+
+import aiohttp
 import pytest
 import pytest_socket
+
+if sys.platform == "win32":
+    # aiodns (used by HA's shared session) does not work on Windows event loops.
+    async def _threaded_resolve(self, host, port=0, family=socket.AF_INET):
+        return await aiohttp.ThreadedResolver().resolve(host, port, family)
+
+    aiohttp.resolver.AsyncResolver.resolve = _threaded_resolve
 
 # Live tests against kundenportal.edg.de need real sockets.
 pytest_socket.disable_socket = lambda *a, **k: None

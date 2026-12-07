@@ -4,6 +4,10 @@ The portal is a server-side rendered form (Athos WasteManagementServlet):
 first letter of the street -> street -> house number -> list of dates.
 Each step is a multipart POST that carries all hidden fields of the
 previous page, so the client replays the form like a browser would.
+
+The result page switches to next year's calendar in early December and then
+drops the remaining dates of the current year. The page's iCal feed keeps
+the next few weeks, so its dates are merged in.
 """
 
 from __future__ import annotations
@@ -16,7 +20,8 @@ import unicodedata
 
 import aiohttp
 
-BASE_URL = "https://kundenportal.edg.de/WasteManagementDortmund/WasteManagementServlet"
+PORTAL_URL = "https://kundenportal.edg.de/WasteManagementDortmund/"
+BASE_URL = PORTAL_URL + "WasteManagementServlet"
 TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 _INPUT_RE = re.compile(r"<INPUT[^>]*>", re.I)
@@ -26,6 +31,10 @@ _SELECT_RE = re.compile(r'<SELECT NAME="([^"]*)"[^>]*>(.*?)</SELECT>', re.I | re
 _OPTION_RE = re.compile(r'<OPTION VALUE="([^"]*)"', re.I)
 _CLUSTER_RE = re.compile(r'<SPAN class="cluster" ID="TermineCluster([^"]+)">', re.I)
 _DATE_RE = re.compile(r"(\d{2})\.(\d{2})\.(\d{4})")
+_ICAL_URL_RE = re.compile(r"WasteManagementServiceServlet\?[^\"'<\s]*SubmitAction=sync[^\"'<\s]*")
+_EVENT_RE = re.compile(r"BEGIN:VEVENT(.*?)END:VEVENT", re.S)
+_DTSTART_RE = re.compile(r"^DTSTART[^:]*:(\d{4})(\d{2})(\d{2})", re.M)
+_SUMMARY_RE = re.compile(r"^SUMMARY[^:]*:(.*)$", re.M)
 
 
 class EdgError(Exception):
@@ -110,6 +119,29 @@ def parse_dates(page: str) -> list[WasteType]:
             )
         )
     return result
+
+
+def parse_ical(text: str) -> list[tuple[date, str]]:
+    """Return (date, summary) pairs, e.g. (2026-12-07, "Restabfall 80 l 02-wöchentl.")."""
+    text = text.replace("\r\n", "\n").replace("\n ", "")
+    events: list[tuple[date, str]] = []
+    for event in _EVENT_RE.findall(text):
+        start = _DTSTART_RE.search(event)
+        summary = _SUMMARY_RE.search(event)
+        if start and summary:
+            day = date(int(start.group(1)), int(start.group(2)), int(start.group(3)))
+            events.append((day, _text(summary.group(1))))
+    return events
+
+
+def merge_ical(types: list[WasteType], events: list[tuple[date, str]]) -> None:
+    """Add iCal dates to the matching waste type (same name and bin size)."""
+    for day, summary in events:
+        candidates = [w for w in types if summary.startswith(w.name)]
+        exact = [w for w in candidates if w.bin_size and w.bin_size in summary]
+        match = exact[0] if len(exact) == 1 else candidates[0] if len(candidates) == 1 else None
+        if match is not None and day not in match.dates:
+            match.dates = sorted([*match.dates, day])
 
 
 class EdgClient:
@@ -209,4 +241,17 @@ class EdgClient:
         )
         if _fields(self._page).get("PageName") != "Terminliste":
             raise EdgAddressError("Address not accepted by portal")
-        return parse_dates(self._page)
+        types = parse_dates(self._page)
+        if ical_url := _ICAL_URL_RE.search(self._page):
+            merge_ical(types, await self._get_ical(html.unescape(ical_url.group(0))))
+        return types
+
+    async def _get_ical(self, path: str) -> list[tuple[date, str]]:
+        # Optional source: the result page alone is still usable without it.
+        try:
+            async with self._session.get(PORTAL_URL + path, timeout=TIMEOUT) as resp:
+                if resp.status != 200:
+                    return []
+                return parse_ical(await resp.text())
+        except (aiohttp.ClientError, TimeoutError):
+            return []
